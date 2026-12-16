@@ -67,12 +67,15 @@ impl Reader<'_> {
         let n = self.u64()? as usize;
         let mut ints = Vec::new();
         for _ in 0..n {
-            if let Value::Int(i) = self.scalar(inner)? {
-                ints.push(i);
+            match self.scalar(inner)? {
+                Value::Int(i) => ints.push(i),
+                Value::Bool(b) => ints.push(b as i64),
+                _ => {}
             }
         }
-        // per-layer head counts are arrays of ints; anything else (token lists) we only skip over
-        Ok(if inner <= 5 || inner == 10 || inner == 11 {
+        // per-layer head counts and sliding-window patterns are arrays of ints or bools; anything else (token
+        // lists) we only skip over
+        Ok(if inner <= 5 || inner == 7 || inner == 10 || inner == 11 {
             Value::Ints(ints)
         } else {
             Value::Other
@@ -114,8 +117,11 @@ pub fn metadata(
 pub struct Shape {
     pub arch: String,
     pub layers: u64,
-    /// K plus V elements per token, summed over layers
+    /// K plus V elements per token, summed over layers that attend to the whole context
     pub kv_per_token: u64,
+    /// the same for sliding-window layers, which only keep the last `window` tokens
+    pub swa_per_token: u64,
+    pub window: u64,
 }
 
 fn int(kv: &[(String, Value)], key: &str) -> Option<i64> {
@@ -135,6 +141,35 @@ fn per_layer(kv: &[(String, Value)], key: &str, layers: usize) -> Option<Vec<i64
             Value::Ints(xs) if xs.len() == layers => Some(xs.clone()),
             _ => None,
         })
+}
+
+/// Which layers use sliding-window attention. A pattern in the file wins; otherwise llama.cpp's default for the
+/// architecture, where every n-th layer sees the whole context. Unknown architectures count as full attention.
+fn swa_layers(kv: &[(String, Value)], arch: &str, layers: usize) -> Option<Vec<bool>> {
+    let key = |k: &str| format!("{arch}.{k}");
+    if int(kv, &key("attention.sliding_window")).unwrap_or(0) <= 0 {
+        return None;
+    }
+    let period = match kv
+        .iter()
+        .find(|(k, _)| *k == key("attention.sliding_window_pattern"))
+    {
+        Some((_, Value::Ints(xs))) if xs.len() == layers => {
+            return Some(xs.iter().map(|x| *x != 0).collect());
+        }
+        Some((_, Value::Int(n))) => *n as usize,
+        _ => match arch {
+            "gemma2" | "gpt-oss" => 2,
+            "cohere2" => 4,
+            "gemma3" => 6,
+            _ => return None,
+        },
+    };
+    Some(
+        (0..layers)
+            .map(|il| period == 0 || il % period < period - 1)
+            .collect(),
+    )
 }
 
 pub fn shape(kv: &[(String, Value)]) -> Option<Shape> {
@@ -157,18 +192,26 @@ pub fn shape(kv: &[(String, Value)]) -> Option<Shape> {
     let embd = int(kv, &key("embedding_length"))?;
     let k_len = int(kv, &key("attention.key_length"));
     let v_len = int(kv, &key("attention.value_length"));
-    let mut total = 0i64;
-    for (h, kvh) in heads.iter().zip(&kv_heads) {
+    let swa = swa_layers(kv, &arch, layers);
+    let (mut full, mut sliding) = (0i64, 0i64);
+    for (il, (h, kvh)) in heads.iter().zip(&kv_heads).enumerate() {
         if *h == 0 || *kvh == 0 {
             continue; // layers without attention (some hybrid models) have no KV cache
         }
         let head_dim = embd / h;
-        total += kvh * (k_len.unwrap_or(head_dim) + v_len.unwrap_or(head_dim));
+        let n = kvh * (k_len.unwrap_or(head_dim) + v_len.unwrap_or(head_dim));
+        if swa.as_ref().is_some_and(|s| s[il]) {
+            sliding += n;
+        } else {
+            full += n;
+        }
     }
     Some(Shape {
-        arch,
         layers: layers as u64,
-        kv_per_token: total as u64,
+        kv_per_token: full as u64,
+        swa_per_token: sliding as u64,
+        window: int(kv, &format!("{arch}.attention.sliding_window")).unwrap_or(0) as u64,
+        arch,
     })
 }
 
@@ -179,9 +222,11 @@ pub fn has_shape_keys(kv: &[(String, Value)]) -> bool {
         && kv.iter().any(|(k, _)| k.starts_with("tokenizer."))
 }
 
-/// KV cache bytes for `context` tokens with 16-bit cache entries, llama.cpp's default.
+/// KV cache bytes for `context` tokens with 16-bit cache entries, llama.cpp's default. Sliding-window layers get
+/// a cache of the window plus one 512-token micro-batch, padded to 256 cells, as llama.cpp allocates it.
 pub fn kv_bytes(shape: &Shape, context: u64) -> u64 {
-    shape.kv_per_token * context * 2
+    let swa_cells = context.min(shape.window + 512).div_ceil(256) * 256;
+    (shape.kv_per_token * context + shape.swa_per_token * swa_cells) * 2
 }
 
 #[cfg(test)]
@@ -311,6 +356,79 @@ mod tests {
         .unwrap();
         // head_dim 64; layers with 4, 0 and 2 KV heads -> (4 + 2) x 64 x 2
         assert_eq!(shape(&kv).unwrap().kv_per_token, 6 * 64 * 2);
+    }
+
+    #[test]
+    fn sliding_window_layers_cache_only_the_window() {
+        // gemma-3-270m: 18 layers, 1 KV head of 256, window 512; every 6th layer is global.
+        // llama.cpp at 32K: 96 MiB for the 3 global layers plus 15 MiB for 15 layers x 1024 cells.
+        let kv = metadata(
+            &file(&[
+                ("general.architecture", 8, string("gemma3")),
+                ("gemma3.block_count", 4, 18u32.to_le_bytes().to_vec()),
+                ("gemma3.embedding_length", 4, 640u32.to_le_bytes().to_vec()),
+                (
+                    "gemma3.attention.head_count",
+                    4,
+                    4u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "gemma3.attention.head_count_kv",
+                    4,
+                    1u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "gemma3.attention.key_length",
+                    4,
+                    256u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "gemma3.attention.value_length",
+                    4,
+                    256u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "gemma3.attention.sliding_window",
+                    4,
+                    512u32.to_le_bytes().to_vec(),
+                ),
+            ]),
+            |_| false,
+        )
+        .unwrap();
+        let sh = shape(&kv).unwrap();
+        assert_eq!((sh.kv_per_token, sh.swa_per_token), (3 * 512, 15 * 512));
+        assert_eq!(kv_bytes(&sh, 32768), 111 << 20);
+        // a short context is smaller than the window, so every layer holds all of it
+        assert_eq!(kv_bytes(&sh, 512), 18 * 512 * 512 * 2);
+    }
+
+    #[test]
+    fn sliding_window_pattern_in_the_file_wins() {
+        let mut pattern = 7u32.to_le_bytes().to_vec(); // element type: bool
+        pattern.extend(4u64.to_le_bytes());
+        pattern.extend([1u8, 0, 1, 0]);
+        let kv = metadata(
+            &file(&[
+                ("general.architecture", 8, string("x")),
+                ("x.block_count", 4, 4u32.to_le_bytes().to_vec()),
+                ("x.embedding_length", 4, 512u32.to_le_bytes().to_vec()),
+                ("x.attention.head_count", 4, 8u32.to_le_bytes().to_vec()),
+                (
+                    "x.attention.sliding_window",
+                    4,
+                    1024u32.to_le_bytes().to_vec(),
+                ),
+                ("x.attention.sliding_window_pattern", 9, pattern),
+            ]),
+            |_| false,
+        )
+        .unwrap();
+        let sh = shape(&kv).unwrap();
+        assert_eq!(
+            (sh.kv_per_token, sh.swa_per_token),
+            (2 * 8 * 128, 2 * 8 * 128)
+        );
     }
 
     #[test]

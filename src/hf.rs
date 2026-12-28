@@ -40,7 +40,7 @@ pub struct Quant {
 
 static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
 static QUANT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[-_.])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?))$")
+    Regex::new(r"(?i)(?:^|[-_.])((?:UD-)?(?:[IT]?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?))$")
         .unwrap()
 });
 
@@ -262,6 +262,10 @@ mod tests {
         assert_eq!(
             quant_name("gpt-oss-20b-MXFP4.gguf").as_deref(),
             Some("MXFP4")
+        );
+        assert_eq!(
+            quant_name("DeepSeek-R1-0528-UD-TQ1_0.gguf").as_deref(),
+            Some("UD-TQ1_0")
         );
         assert_eq!(quant_name("README.md"), None);
         assert_eq!(quant_name("tokenizer.gguf"), None);
